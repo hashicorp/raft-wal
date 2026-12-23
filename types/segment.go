@@ -104,8 +104,8 @@ type SegmentWriter interface {
 
 	// Append adds one or more entries. It must not return until the entries are
 	// durably stored otherwise raft's guarantees will be compromised. Append must
-	// not be called concurrently with any other call to Sealed, Append or
-	// ForceSeal.
+	// not be called concurrently with Append or ForceSeal, or with Sealed unless
+	// the concrete implementation documents a stronger concurrency guarantee.
 	Append(entries []LogEntry) error
 
 	// Sealed returns whether the segment is sealed or not. If it is it returns
@@ -114,7 +114,8 @@ type SegmentWriter interface {
 	// cheap in the common case. This design allows the final Append to write out
 	// the index or any additional data needed at seal time in the same fsync.
 	// Sealed must not be called concurrently with any other call to Sealed,
-	// Append or ForceSeal.
+	// Append or ForceSeal unless the concrete implementation documents a
+	// stronger concurrency guarantee.
 	Sealed() (bool, uint64, error)
 
 	// ForceSeal causes the segment to become sealed by writing out an index
@@ -126,8 +127,9 @@ type SegmentWriter interface {
 	// be called on a segment that has already been sealed and should just return
 	// the existing index offset in that case. (We don't actually rely on that
 	// currently but it's easier not to assume we'll always call it at most once).
-	// ForceSeal must not be called concurrently with any other call to Sealed,
-	// Append or ForceSeal.
+	// ForceSeal must not be called concurrently with Append or ForceSeal, or with
+	// Sealed unless the concrete implementation documents a stronger concurrency
+	// guarantee.
 	ForceSeal() (uint64, error)
 
 	// LastIndex returns the most recently persisted index in the log. It must

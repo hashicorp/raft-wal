@@ -59,6 +59,9 @@ func TestConcurrentReadersAndWriter(t *testing.T) {
 		// Follow the tail
 		idx := uint64(1)
 		for {
+			if _, _, err := wf.Sealed(); err != nil {
+				panic("error during sealed: " + err.Error())
+			}
 			// Complete once writer has stopped and we've read all of it's written
 			// entries.
 			finalIdx := atomic.LoadUint64(&sealedMaxIndex)
@@ -117,6 +120,85 @@ func TestConcurrentReadersAndWriter(t *testing.T) {
 	require.Greater(t, int(atomic.LoadUint64(&lastIndexWritten)), 1000)
 	require.Greater(t, int(atomic.LoadUint64(&numReads)), 1000)
 	require.Greater(t, int(atomic.LoadUint64(&sealedMaxIndex)), 1000)
+}
+
+type blockingSyncFile struct {
+	types.WritableFile
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *blockingSyncFile) Sync() error {
+	close(f.entered)
+	<-f.release
+	return f.WritableFile.Sync()
+}
+
+func TestSealedWaitsForCommit(t *testing.T) {
+	f := NewFiler("test", newTestVFS())
+	info := testSegment(1)
+	info.SizeLimit = 1
+	sw, err := f.Create(info)
+	require.NoError(t, err)
+	w := sw.(*Writer)
+	defer w.Close()
+	blocking := &blockingSyncFile{WritableFile: w.wf, entered: make(chan struct{}), release: make(chan struct{})}
+	w.wf = blocking
+	done := make(chan error, 1)
+	go func() { done <- w.Append([]types.LogEntry{{Index: 1, Data: []byte("test")}}) }()
+	<-blocking.entered
+	sealed, offset, err := w.Sealed()
+	close(blocking.release)
+	require.NoError(t, <-done)
+	require.NoError(t, err)
+	require.False(t, sealed)
+	require.Zero(t, offset)
+	sealed, offset, err = w.Sealed()
+	require.NoError(t, err)
+	require.True(t, sealed)
+	require.NotZero(t, offset)
+}
+
+func TestForceSealRetriesAfterSyncFailure(t *testing.T) {
+	f := NewFiler("test", newTestVFS())
+	info := testSegment(1)
+	w, err := f.Create(info)
+	require.NoError(t, err)
+	defer w.Close()
+	require.NoError(t, w.Append([]types.LogEntry{{Index: 1, Data: []byte("test")}}))
+	testFileFor(t, w).failNextSync()
+	_, err = w.ForceSeal()
+	require.Error(t, err)
+	sealed, _, err := w.Sealed()
+	require.NoError(t, err)
+	require.False(t, sealed)
+	offset, err := w.ForceSeal()
+	require.NoError(t, err)
+	sealed, got, err := w.Sealed()
+	require.NoError(t, err)
+	require.True(t, sealed)
+	require.Equal(t, offset, got)
+}
+
+func TestRecoveryIgnoresUncommittedIndex(t *testing.T) {
+	f := NewFiler("test", newTestVFS())
+	info := testSegment(1)
+	w, err := f.Create(info)
+	require.NoError(t, err)
+	require.NoError(t, w.Append([]types.LogEntry{{Index: 1, Data: []byte("test")}}))
+	_, err = w.ForceSeal()
+	require.NoError(t, err)
+	file := testFileFor(t, w)
+	_, err = file.WriteAt(make([]byte, frameHeaderLen), int64(file.maxWritten-frameHeaderLen))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	w, err = f.RecoverTail(info)
+	require.NoError(t, err)
+	defer w.Close()
+	sealed, _, err := w.Sealed()
+	require.NoError(t, err)
+	require.False(t, sealed)
+	require.NoError(t, w.Append([]types.LogEntry{{Index: 2, Data: []byte("next")}}))
 }
 
 func TestWriterRecoversFromWriteFailure(t *testing.T) {
