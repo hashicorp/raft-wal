@@ -21,6 +21,9 @@ type Writer struct {
 	// yet committed to disk!
 	commitIdx uint64
 
+	// sealedIndex is published only after the index frame is committed.
+	sealedIndex atomic.Uint64
+
 	// offsets is the index offset. The first element corresponds to the
 	// BaseIndex. It is accessed concurrently by readers and the single writer
 	// without locks! This is race-free via the following invariants:
@@ -38,7 +41,7 @@ type Writer struct {
 	offsets atomic.Value // []uint32
 
 	// writer state is accessed only on the (serial) write path so doesn't need
-	// synchronization.
+	// synchronization. Concurrent Sealed calls read sealedIndex instead.
 	writer struct {
 		// commitBuf stores the pending frames waiting to be flushed to the current
 		// tail block.
@@ -95,6 +98,7 @@ func recoverFile(info types.SegmentInfo, wf types.WritableFile, bufPool *sync.Po
 	if err := w.recoverTail(); err != nil {
 		return nil, err
 	}
+	w.sealedIndex.Store(w.writer.indexStart)
 
 	return w, nil
 }
@@ -124,8 +128,10 @@ func (w *Writer) recoverTail() error {
 		offset     int64
 		crcStart   int64
 		offsetsLen int
+		indexStart uint64
 	}
 	var prevCommit, finalCommit *commitInfo
+	var indexStart uint64
 
 	offsets := make([]uint32, 0, 32*1024)
 
@@ -139,7 +145,7 @@ func (w *Writer) recoverTail() error {
 			// So this segment was sealed! (or attempted) keep track of this
 			// indexStart in case it turns out the Seal actually committed completely.
 			// We store the start of the actual array not the frame header.
-			w.writer.indexStart = uint64(offset) + frameHeaderLen
+			indexStart = uint64(offset) + frameHeaderLen
 
 		case FrameCommit:
 			// The payload is not the length field in this case!
@@ -149,6 +155,7 @@ func (w *Writer) recoverTail() error {
 				offset:     offset,
 				crcStart:   0,            // First commit includes the file header
 				offsetsLen: len(offsets), // Track how many entries were found up to this commit point.
+				indexStart: indexStart,
 			}
 			if prevCommit != nil {
 				finalCommit.crcStart = prevCommit.offset + frameHeaderLen
@@ -193,6 +200,7 @@ func (w *Writer) recoverTail() error {
 		// after the last commit.
 		offsets = offsets[:finalCommit.offsetsLen]
 		w.offsets.Store(offsets)
+		w.writer.indexStart = finalCommit.indexStart
 
 		// Since at least one commit was found, the header better be valid!
 		return validateFileHeader(*readInfo, w.info)
@@ -216,6 +224,7 @@ func (w *Writer) recoverTail() error {
 		// All is good. We already setup the state we need for writer other than
 		// offsets.
 		w.offsets.Store(offsets)
+		w.writer.indexStart = finalCommit.indexStart
 
 		// Since at least one commit was found, the header better be valid!
 		return validateFileHeader(*readInfo, w.info)
@@ -229,6 +238,7 @@ func (w *Writer) recoverTail() error {
 	}
 
 	w.writer.writeOffset = uint32(prevCommit.offset + frameHeaderLen)
+	w.writer.indexStart = prevCommit.indexStart
 	offsets = offsets[:prevCommit.offsetsLen]
 	w.offsets.Store(offsets)
 
@@ -299,6 +309,7 @@ func (w *Writer) Append(entries []types.LogEntry) error {
 	}
 
 	flushed = true
+	w.sealedIndex.Store(w.writer.indexStart)
 
 	// Commit in-memory
 	atomic.StoreUint64(&w.commitIdx, entries[len(entries)-1].Index)
@@ -481,11 +492,14 @@ func (w *Writer) sync() error {
 // meta data. WAL will call this after every append so it should be relatively
 // cheap in the common case. This design allows the final Append to write out
 // the index or any additional data needed at seal time in the same fsync.
+// Sealed can be called concurrently with Append or ForceSeal and reports only
+// a successfully committed seal.
 func (w *Writer) Sealed() (bool, uint64, error) {
-	if w.writer.indexStart == 0 {
+	indexStart := w.sealedIndex.Load()
+	if indexStart == 0 {
 		return false, 0, nil
 	}
-	return true, w.writer.indexStart, nil
+	return true, indexStart, nil
 }
 
 // ForceSeal forces us to seal the segment by writing out an index block
@@ -496,6 +510,15 @@ func (w *Writer) ForceSeal() (uint64, error) {
 		// Already sealed, this is a no-op.
 		return w.writer.indexStart, nil
 	}
+	beforeBuf, beforeCRC := w.writer.commitBuf, w.writer.crc
+	beforeOffset := w.writer.writeOffset
+	committed := false
+	defer func() {
+		if !committed {
+			w.writer.commitBuf, w.writer.crc = beforeBuf, beforeCRC
+			w.writer.writeOffset, w.writer.indexStart = beforeOffset, 0
+		}
+	}()
 
 	// Seal the segment! We seal it by writing an index frame before we commit.
 	if err := w.appendIndex(); err != nil {
@@ -506,6 +529,8 @@ func (w *Writer) ForceSeal() (uint64, error) {
 	if err := w.appendCommit(); err != nil {
 		return 0, err
 	}
+	committed = true
+	w.sealedIndex.Store(w.writer.indexStart)
 
 	return w.writer.indexStart, nil
 }
